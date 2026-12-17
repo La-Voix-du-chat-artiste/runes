@@ -176,6 +176,32 @@ class PlanControllerTest < ActionDispatch::IntegrationTest
     assert_response :unprocessable_entity
   end
 
+  test "move_card rejects malformed and negative indexes before touching the board" do
+    mmd = File.join(@tmp, "docs", "missions", "m1-contact.mmd")
+    before = File.read(mmd)
+
+    %w[abc -1 1.5].each do |bad|
+      post move_plan_card_path("m1-contact", index: bad), params: { to: "done" }, as: :json
+      assert_response :unprocessable_entity
+      assert_match(/invalid card index/, response.body)
+    end
+    assert_equal before, File.read(mmd)
+  end
+
+  test "show escapes LIKE metacharacters when matching mission packets" do
+    File.write(File.join(@tmp, "docs", "missions", "m_1.md"), "# Underscore mission\n")
+    Packet.create!(topic: "runes/prompts", kind: "prompt", payload: "mX1 literal wildcard",
+                   payload_bytes: 20, occurred_at: Time.current, received_at: Time.current)
+    Packet.create!(topic: "runes/prompts", kind: "prompt", payload: "m_1 real mission",
+                   payload_bytes: 16, occurred_at: Time.current, received_at: Time.current)
+
+    get plan_mission_path("m_1")
+
+    assert_response :success
+    assert_match "m_1 real mission", response.body
+    assert_no_match(/mX1 literal wildcard/, response.body)
+  end
+
   test "move_card 404s on unknown missions" do
     post move_plan_card_path("nope", index: 0), params: { to: "done" }, as: :json
     assert_response :not_found

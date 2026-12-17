@@ -50,4 +50,27 @@ class AlertDetectorTest < ActiveSupport::TestCase
     alerts = AlertDetector.call
     assert_empty alerts.select { |a| a.kind == "signature_failure" }
   end
+
+  def test_recent_cache_throttles_the_24h_scan
+    previous = Rails.cache
+    Rails.cache = ActiveSupport::Cache::MemoryStore.new
+    Rails.cache.clear
+
+    packet(agent_id: "writer", fingerprint: "aa", signature_state: "invalid")
+    AlertDetector.recent!
+    assert_equal 1, Alert.find_by(kind: "signature_failure", subject: "writer").count
+
+    packet(agent_id: "writer", fingerprint: "aa", signature_state: "invalid")
+    AlertDetector.recent!
+    assert_equal 1, Alert.find_by(kind: "signature_failure", subject: "writer").count,
+                 "a second page view inside the interval reuses the cached run"
+
+    Rails.cache.clear
+    AlertDetector.recent!
+    # A fresh scan recounts every invalid packet still inside the window (2),
+    # which is added to the existing alert row (1 + 2).
+    assert_equal 3, Alert.find_by(kind: "signature_failure", subject: "writer").count
+  ensure
+    Rails.cache = previous
+  end
 end

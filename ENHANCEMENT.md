@@ -8,7 +8,7 @@ vapour — every item is specified, spiked, or scoped.
 
 Status of the world at the last update (2026-11-12): parent suite
 **1148 runs / 6802 assertions / 0 failures, 3 skips**; observatory
-**241 / 1220 / 0**. The `/spinel` compiler checkout is now in-repo at pin
+**347 runs / 1754 assertions / 0 failures**. The `/spinel` compiler checkout is now in-repo at pin
 a2bd89005 with a prebuilt `spinel/bin/spinel` (kernel self-check 70/70,
 compiled fleet runtime green — §1 below); `wasi-sdk` 25.0 is in `tmp/`
 for the S1 wasm spike.

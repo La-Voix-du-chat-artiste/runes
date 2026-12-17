@@ -17,7 +17,8 @@ class PlanController < ApplicationController
 
     @board = MissionStore.board_for(@mission)
     @body = MissionStore.mission_body(@mission)
-    @packets = Packet.where("payload LIKE ?", "%#{@mission.id}%").recent.limit(20).to_a
+    pattern = "%#{Packet.sanitize_sql_like(@mission.id)}%"
+    @packets = Packet.where("payload LIKE ? ESCAPE '\\'", pattern).recent.limit(20).to_a
   end
 
   # --- slice 3 write actions (non-GET, so behind the token gate) -----------
@@ -29,7 +30,8 @@ class PlanController < ApplicationController
     FabricPublisher.publish("runes/docs/added", {
       "sha" => Digest::SHA256.file(path).hexdigest, "ext" => "md",
       "bytes" => File.size(path), "name" => File.basename(path),
-      "uploaded_by" => "observatory-ui", "kind" => "epic"
+      "uploaded_by" => "observatory-ui", "kind" => "epic",
+      "at" => Time.current.utc.iso8601
     })
     redirect_to plan_path, notice: "Epic written: #{File.basename(path)}"
   rescue MissionStore::Error => e
@@ -63,7 +65,12 @@ class PlanController < ApplicationController
     mission = MissionStore.find_mission(params[:id])
     raise ActionController::RoutingError, "no such mission" unless mission
 
-    result = MissionStore.move_card(mission, index: params[:index].to_i, to: params[:to].to_s)
+    raw_index = params[:index].to_s
+    unless raw_index.match?(/\A\d+\z/)
+      render plain: "invalid card index (expected a non-negative integer)", status: :unprocessable_entity and return
+    end
+
+    result = MissionStore.move_card(mission, index: raw_index.to_i, to: params[:to].to_s)
     if result[:error]
       render plain: result[:error], status: :unprocessable_entity and return
     end

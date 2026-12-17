@@ -96,6 +96,10 @@ class FabricIngest
     # and in the ConnectorChanged handler.
     @connector_settings = nil
     @pending_connector_settings = nil
+    # Loaded once after the first subscription is live (so a locked database
+    # cannot delay the subscribe); a differing active profile then triggers a
+    # deliberate rebuild onto the configured connector.
+    @initial_connector_loaded = false
   end
 
   def run
@@ -111,15 +115,17 @@ class FabricIngest
       rescue Interrupt
         break
       rescue ConnectorChanged
-        # A deliberate connector switch: rebuild immediately, no backoff,
-        # and not counted as an outage reconnect. The new settings were read
-        # by the wait loop when it noticed the epoch move.
+        # A deliberate connector switch: close the old transport FIRST (or it
+        # would keep its subscription and keep recording the old broker beside
+        # the new one), then rebuild immediately without outage backoff.
+        disconnect
         @connector_settings = @pending_connector_settings
         log "active connector changed (epoch #{current_connector_epoch}): rebuilding transport"
         @attempts = 0
         delay = @backoff
         next
       rescue StandardError, LoadError => e
+        disconnect
         # LoadError is a ScriptError, not a StandardError: `mqtt311`'s lazy
         # `require "mqtt"` (a gem this app deliberately does not declare)
         # would otherwise kill the process instead of being retried and said
@@ -189,10 +195,18 @@ class FabricIngest
   # One pruning pass; never raises into the caller (a locked database must not
   # take the ingest down).
   def prune_once!
-    PacketRecorder.prune!
-  rescue StandardError => e
-    @logger.warn("[observer] prune failed: #{e.class}: #{e.message}") if @logger.respond_to?(:warn)
-    0
+    deleted = 0
+    begin
+      deleted = PacketRecorder.prune!
+    rescue StandardError => e
+      @logger.warn("[observer] prune failed: #{e.class}: #{e.message}") if @logger.respond_to?(:warn)
+    end
+    begin
+      AlertDetector.recent!
+    rescue StandardError => e
+      @logger.warn("[observer] alert refresh failed: #{e.class}: #{e.message}") if @logger.respond_to?(:warn)
+    end
+    deleted
   end
 
   private
@@ -207,14 +221,14 @@ class FabricIngest
       "runes_observer/Gemfile (or use RUNES_TRANSPORT=mqtt5 / inproc, which need nothing)"
   end
 
-  def default_transport(kind:, host:, port:, client_id:)
+  def default_transport(kind:, host:, port:, client_id:, **extra)
     unless defined?(Runes::Transport)
       raise MissingTransport,
             "Runes::Transport is not loaded: point RUNES_HARNESS_LIB at a harness checkout"
     end
 
     Runes::Transport.build(kind: kind, host: host, port: port, client_id: client_id,
-                           on_health: method(:on_transport_health))
+                           on_health: method(:on_transport_health), **extra)
   end
 
   def connect_and_consume
@@ -224,14 +238,20 @@ class FabricIngest
     # here: the subscription must register before any database access, or a
     # locked database would delay the subscribe past messages published in
     # the meantime (FabricIngestLockTest).
-    connector_settings = @connector_settings
-    host = connector_settings&.dig(:host) || @host
-    port = connector_settings&.dig(:port) || @port
-    kind = connector_settings&.dig(:kind).presence || @transport_kind
+    connector_settings = @connector_settings || {}
+    host = connector_settings[:host] || @host
+    port = connector_settings[:port] || @port
+    kind = connector_settings[:kind].presence || @transport_kind
     @host, @port, @transport_kind = host, port, kind
 
-    transport = @transport_factory.call(kind: kind, host: host, port: port,
-                                        client_id: "runes-observer-#{Process.pid}")
+    transport_options = {
+      kind: kind, host: host, port: port,
+      client_id: "runes-observer-#{Process.pid}"
+    }
+    %i[tls username password].each do |key|
+      transport_options[key] = connector_settings[key] if connector_settings.key?(key)
+    end
+    transport = @transport_factory.call(**transport_options)
     @transport = transport
     transport.connect unless transport.connected?
     warn_if_process_local(transport)
@@ -243,6 +263,15 @@ class FabricIngest
     # First DB access happens only now, after the subscription is live — same
     # ordering the health write always had.
     @seen_epoch = current_connector_epoch
+    unless @initial_connector_loaded
+      @initial_connector_loaded = true
+      active = safe_active_settings
+      if active != @connector_settings && active != connector_settings
+        @pending_connector_settings = active
+        raise ConnectorChanged, "initial active connector differs from env settings"
+      end
+      @connector_settings = active
+    end
     IngestStatus.mark_connected!(host: host, port: port, transport: transport.name)
     log "subscribed to #{@topic} and #{A2A_TOPIC} on #{host}:#{port} via #{transport.describe}"
 

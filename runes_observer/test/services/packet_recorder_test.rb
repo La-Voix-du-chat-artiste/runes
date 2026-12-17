@@ -216,6 +216,29 @@ class PacketRecorderTest < ActiveSupport::TestCase
     assert_equal newest, Packet.order(:id).pluck(:id)
   end
 
+  test "prune! also expires old alerts, document rows and workflow runs" do
+    old_alert = Alert.record(kind: "impersonation", subject: "old", at: 40.days.ago)
+    fresh_alert = Alert.record(kind: "impersonation", subject: "fresh", at: Time.current)
+    old_doc = Document.create!(sha: "a" * 64, ext: "txt", bytes: 1, name: "old.txt")
+    old_doc.update_columns(created_at: 40.days.ago, updated_at: 40.days.ago)
+    fresh_doc = Document.create!(sha: "b" * 64, ext: "txt", bytes: 1, name: "fresh.txt")
+    old_run = WorkflowRun.create!(run_id: "old-run", workflow: "w.rb", status: "ok",
+                                  started_at: 40.days.ago, finished_at: 40.days.ago)
+    WorkflowStep.create!(workflow_run: old_run, position: 0, status: "ok")
+    fresh_run = WorkflowRun.create!(run_id: "fresh-run", workflow: "w.rb", status: "ok",
+                                    started_at: Time.current, finished_at: Time.current)
+
+    PacketRecorder.prune!(days: 7)
+
+    assert_nil Alert.find_by(id: old_alert.id)
+    assert_not_nil Alert.find_by(id: fresh_alert.id)
+    assert_nil Document.find_by(id: old_doc.id)
+    assert_not_nil Document.find_by(id: fresh_doc.id)
+    assert_nil WorkflowRun.find_by(id: old_run.id)
+    assert_equal 0, WorkflowStep.where(workflow_run_id: old_run.id).count
+    assert_not_nil WorkflowRun.find_by(id: fresh_run.id)
+  end
+
   test "MAX_PACKETS=0 means no cap, not truncate the whole table" do
     3.times { |i| PacketRecorder.record(topic: "runes/prompts", payload: JSON.generate("request_id" => "c#{i}")) }
 

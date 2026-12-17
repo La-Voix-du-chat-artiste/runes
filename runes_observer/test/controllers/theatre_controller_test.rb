@@ -4,6 +4,7 @@ require "test_helper"
 # controller wired to the structured feed; /wall is the kiosk.
 class TheatreControllerTest < ActionDispatch::IntegrationTest
   test "theatre renders the svg graph and the controller data" do
+    last_id = Packet.maximum(:id).to_i
     get theatre_path
 
     assert_response :success
@@ -13,6 +14,7 @@ class TheatreControllerTest < ActionDispatch::IntegrationTest
     assert_match "runes-beta", response.body
     assert_match "data-theatre-data-value", response.body
     assert_match "fields=1", response.body
+    assert_match %(data-theatre-last-id-value="#{last_id}"), response.body
     assert_match "<svg", response.body
   end
 
@@ -49,7 +51,8 @@ class TheatreControllerTest < ActionDispatch::IntegrationTest
     assert_equal "runes-alpha", entry["agent_id"]
     assert_equal "req-1", entry["request_id"]
     assert entry.key?("from")
-    assert entry["html"].present?
+    refute entry.key?("html"), "fields=1 is the fast path: no partial rendering"
+    refute body.key?("stats"), "fields=1 skips per-poll aggregate counts"
   end
 
   test "the feed without fields keeps the original shape" do
@@ -60,5 +63,6 @@ class TheatreControllerTest < ActionDispatch::IntegrationTest
     entry = body["packets"].first
     assert entry.key?("html")
     assert_not entry.key?("topic")
+    assert body.key?("stats")
   end
 end

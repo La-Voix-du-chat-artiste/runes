@@ -53,9 +53,29 @@ export default class extends Controller {
       })
       if (!res.ok) throw new Error(`move failed: ${res.status}`)
       const card = this.cardTargets.find(c => c.dataset.cardIndex === String(index))
-      if (card) columnEl.appendChild(card)
+      if (card) {
+        columnEl.appendChild(card)
+        this.reindex()
+      }
     } catch (e) {
       window.location.reload()
+    }
+  }
+
+  // The server addresses cards by their global index across columns in
+  // todo / in_progress / done / blocked order. Moving a DOM node changes
+  // that order, so refresh every index (and column counts) before the next
+  // drag; otherwise the next move would address the wrong card.
+  reindex() {
+    let index = 0
+    for (const col of this.columnTargets) {
+      const cards = col.querySelectorAll('[data-mission-board-target="card"]')
+      for (const card of cards) {
+        card.dataset.cardIndex = String(index)
+        index += 1
+      }
+      const count = col.querySelector(".kanban-col__count")
+      if (count) count.textContent = String(cards.length)
     }
   }
 }

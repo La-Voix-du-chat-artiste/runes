@@ -72,24 +72,36 @@ class DocStoreService
     # Store an uploaded file (ActionDispatch::Http::UploadedFile or anything
     # responding to #read) and upsert the Document row. Returns the Document.
     def put_upload(upload, name: nil, uploaded_by: nil)
-      content = upload.read
-      raise Error, "doc store: upload exceeds #{MAX_BYTES} bytes" if content.bytesize > MAX_BYTES
+      raise Error, "doc store: upload is not a readable file" unless upload.respond_to?(:read)
 
       original = name.presence || (upload.respond_to?(:original_filename) ? upload.original_filename : nil).to_s
       ext = File.extname(original).sub(/\A\./, "").downcase
       ext = "txt" if ext.empty?
       raise Error, "doc store: unsupported extension .#{ext}" unless valid_ext?(ext)
 
+      # Check the byte size before reading so an oversized upload is refused
+      # without being materialized into a String in the web process.
+      declared_size = upload_size(upload)
+      if declared_size && declared_size > MAX_BYTES
+        raise Error, "doc store: upload exceeds #{MAX_BYTES} bytes"
+      end
+
+      content = upload.read.to_s
+      raise Error, "doc store: upload exceeds #{MAX_BYTES} bytes" if content.bytesize > MAX_BYTES
+      raise Error, "doc store: upload is empty" if content.empty?
+
       put_string(content, ext: ext, name: original.presence || "document.#{ext}", uploaded_by: uploaded_by)
     end
 
     def put_string(content, ext:, name:, uploaded_by: nil)
       raise Error, "doc store: unsupported extension .#{ext}" unless valid_ext?(ext)
+
+      content = content.to_s
+      raise Error, "doc store: content is empty" if content.empty?
+      raise Error, "doc store: content exceeds #{MAX_BYTES} bytes" if content.bytesize > MAX_BYTES
+
       result = store.put(content, ext: ext)
-      doc = Document.find_or_initialize_by(sha: result[:sha], ext: ext)
-      doc.assign_attributes(bytes: result[:bytes], name: name, uploaded_by: uploaded_by)
-      doc.save!
-      doc
+      upsert_document(result, ext: ext, name: name.to_s, uploaded_by: uploaded_by)
     end
 
     # The on-disk path for a stored hash — re-validated here even though the
@@ -104,6 +116,42 @@ class DocStoreService
     def reset_cache!
       @root = nil
       @store = nil
+    end
+
+    private
+
+    def upload_size(upload)
+      if upload.respond_to?(:tempfile) && upload.tempfile.respond_to?(:size)
+        upload.tempfile.size
+      elsif upload.respond_to?(:size)
+        upload.size
+      end
+    end
+
+    # A duplicate content upload shares the same sha+ext row. Keep the first
+    # upload's metadata (provenance and name) rather than clobbering it; fill
+    # blanks only. Retry once if two concurrent uploads race the unique index.
+    def upsert_document(result, ext:, name:, uploaded_by:)
+      attempts = 0
+      begin
+        doc = Document.find_or_initialize_by(sha: result[:sha], ext: ext)
+        if doc.new_record?
+          fallback = name.presence || "document.#{ext}"
+          doc.assign_attributes(bytes: result[:bytes], name: fallback, uploaded_by: uploaded_by.presence)
+        else
+          doc.bytes = result[:bytes]
+          doc.name = name if doc.name.blank? && name.present?
+          doc.uploaded_by = uploaded_by if doc.uploaded_by.blank? && uploaded_by.present?
+        end
+        doc.save!
+        doc
+      rescue ActiveRecord::RecordNotUnique
+        attempts += 1
+        retry if attempts <= 1
+        raise Error, "doc store: document record raced another upload"
+      rescue ActiveRecord::RecordInvalid => e
+        raise Error, "doc store: could not record document (#{e.record.errors.full_messages.to_sentence})"
+      end
     end
   end
 end

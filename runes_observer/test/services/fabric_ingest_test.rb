@@ -29,6 +29,30 @@ class StubbornTransport
   def disconnect = nil
 end
 
+# Records the exact options the ingest handed the transport and logs disconnects
+# so a test can prove a rebuild closes the old connection first.
+class RecordingTransport
+  attr_reader :options
+
+  def initialize(options, disconnects)
+    @options = options
+    @disconnects = disconnects
+    @connected = true
+  end
+
+  def name = "Recording"
+  def describe = "Recording"
+  def connect = self
+  def connected? = @connected
+  def subscribe(_filter, &_block) = nil
+  def subscriptions = []
+  def disconnect
+    @disconnects << @options
+    @connected = false
+    nil
+  end
+end
+
 # The ingest is driven end to end through a REAL `Runes::Transport::InProcess`
 # hub: no broker, no ports, no fake client. Publishing on one transport and
 # reading it on the ingest's own subscription is exactly what the mqtt5 path
@@ -39,6 +63,7 @@ class FabricIngestTest < ActiveSupport::TestCase
     Packet.delete_all
     Agent.delete_all
     IngestStatus.delete_all
+    Connector.delete_all
     PacketRecorder.reset_cache!
     Runes::Transport::InProcess.reset!
   end
@@ -181,6 +206,37 @@ class FabricIngestTest < ActiveSupport::TestCase
     ingest&.stop
     thread&.join(5)
     Connector.delete_all
+  end
+
+  test "an active connector present at boot is loaded after subscribe and TLS/auth are passed through" do
+    ENV["RUNES_CONNECTOR_INITIAL_PW"] = "s3cret"
+    connector = Connector.create!(name: "initial", host: "broker.example", port: 8883,
+                                  transport: "mqtt5", tls: true, username: "observer",
+                                  password_env: "RUNES_CONNECTOR_INITIAL_PW", active: true)
+    built = []
+    disconnects = []
+    factory = lambda do |**kwargs|
+      built << kwargs
+      RecordingTransport.new(kwargs, disconnects)
+    end
+    ingest = FabricIngest.new(logger: Logger.new(IO::NULL), transport_factory: factory,
+                              poll_interval: 0.01, backoff: 0.01, disconnect_grace: 60)
+    thread = Thread.new { ingest.run }
+
+    Timeout.timeout(10) { sleep 0.02 until built.size >= 2 }
+    assert_equal IngestStatus.default_host, built.first[:host]
+    assert_equal "broker.example", built.last[:host]
+    assert_equal 8883, built.last[:port]
+    assert_equal "mqtt5", built.last[:kind]
+    assert_equal true, built.last[:tls]
+    assert_equal "observer", built.last[:username]
+    assert_equal "s3cret", built.last[:password]
+    assert_equal 1, disconnects.size, "the env transport is closed before the connector rebuild"
+  ensure
+    ingest&.stop
+    thread&.join(5)
+    connector&.destroy
+    ENV.delete("RUNES_CONNECTOR_INITIAL_PW")
   end
 
   # doc5.md O0.6: sharing the transport API with the agents made the observer

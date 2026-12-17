@@ -35,11 +35,7 @@
   </div>
   <div class="field">
     <%= form.label :password_env, "Password env var (optional)" %>
-    <%= form.text_field :password_env, placeholder: "RUNES_MQTT_PASSWORD — the secret itself is never stored" %>
-  </div>
-  <div class="field">
-    <%= form.label :active, "Active" %>
-    <%= form.check_box :active %>
+    <%= form.text_field :password_env, placeholder: "RUNES_CONNECTOR_BROKER_PASSWORD — the secret itself is never stored", pattern: "RUNES_CONNECTOR_[A-Z0-9_]+" %>
   </div>
 
   <%= form.submit class: "btn" %>

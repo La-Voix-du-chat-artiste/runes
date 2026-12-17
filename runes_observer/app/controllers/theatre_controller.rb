@@ -7,10 +7,12 @@
 class TheatreController < ApplicationController
   def show
     @graph = Theatre::Graph.new.to_h
+    @last_id = Packet.maximum(:id).to_i
   end
 
   def wall
     @graph = Theatre::Graph.new.to_h
+    @last_id = Packet.maximum(:id).to_i
     render :show, layout: "kiosk"
   end
 end

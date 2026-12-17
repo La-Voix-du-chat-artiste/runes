@@ -10,10 +10,23 @@
 #                     (signature_state invalid/untrusted), grouped by agent
 class AlertDetector
   SIGNATURE_FAILURE_STATES = %w[invalid untrusted].freeze
+  RECENT_WINDOW = 24.hours
+  RECENT_CACHE_KEY = "runes_observer:alerts:recent"
+  RECENT_INTERVAL = 15.seconds
 
   class << self
     def call(scope: Packet.all, at: Time.current)
       impersonation_alerts(scope, at) + signature_failure_alerts(scope, at)
+    end
+
+    # The /alerts page and the ingest pruner both refresh recent alerts. A
+    # short cache window keeps a page refresh from rescanning 24h of packets
+    # every time; with NullStore (tests) the block simply runs each call.
+    def recent!(window: RECENT_WINDOW, at: Time.current)
+      Rails.cache.fetch(RECENT_CACHE_KEY, expires_in: RECENT_INTERVAL) do
+        call(scope: Packet.where("occurred_at >= ?", at - window), at: at)
+        true
+      end
     end
 
     private

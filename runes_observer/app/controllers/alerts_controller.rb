@@ -2,9 +2,9 @@
 # is the one write an operator makes ("I have seen this").
 class AlertsController < ApplicationController
   def index
-    # Re-run the detectors over recent packets so the page is live even
-    # between ingest batches.
-    AlertDetector.call(scope: Packet.since(24.hours.ago))
+    # Refresh the 24h detectors through the short cache window; the ingest
+    # pruner also calls this so alerts stay current without page views.
+    AlertDetector.recent!
     @alerts = Alert.recent_first.limit(100).to_a
     @unacked = Alert.unacknowledged.count
   end

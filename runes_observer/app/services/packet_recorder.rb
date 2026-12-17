@@ -17,6 +17,13 @@ class PacketRecorder
   DEDUPE_WINDOW = 10.0
   DEFAULT_RETENTION_DAYS = 7
   DEFAULT_MAX_PACKETS = 200_000
+  # Delete at most this many rows per SQLite statement when pruning; a single
+  # huge `DELETE ... WHERE id IN (...)` can exceed SQLite's bind limit and
+  # hold the write lock for too long.
+  PRUNE_BATCH_SIZE = 5_000
+  DEFAULT_ALERT_RETENTION_DAYS = 30
+  DEFAULT_DOCUMENT_RETENTION_DAYS = 30
+  DEFAULT_WORKFLOW_RETENTION_DAYS = 30
   # User properties are publisher-controlled: bound both the number of pairs
   # and the size of each value so one hostile publisher cannot inflate the
   # database through a header field. Truncation happens per value, never on
@@ -139,19 +146,29 @@ class PacketRecorder
     def prune!(days: retention_days, max: max_packets, agent_days: agent_retention_days)
       deleted = 0
       if days.to_i.positive?
-        deleted += Packet.where("occurred_at < ?", days.to_i.days.ago).delete_all
+        cutoff = days.to_i.days.ago
+        loop do
+          ids = Packet.where("occurred_at < ?", cutoff).order(:id).limit(PRUNE_BATCH_SIZE).pluck(:id)
+          break if ids.empty?
+
+          deleted += Packet.where(id: ids).delete_all
+        end
       end
 
       cap = max.nil? ? nil : max.to_i
       if cap&.positive?
         excess = Packet.count - cap
-        if excess.positive?
-          ids = Packet.order(id: :asc).limit(excess).pluck(:id)
+        while excess.positive?
+          ids = Packet.order(id: :asc).limit([excess, PRUNE_BATCH_SIZE].min).pluck(:id)
+          break if ids.empty?
+
           deleted += Packet.where(id: ids).delete_all
+          excess -= ids.size
         end
       end
 
       pruned_agents = prune_agents!(days: agent_days)
+      prune_auxiliary!
 
       if deleted.positive?
         refresh_agent_counts!
@@ -159,6 +176,54 @@ class PacketRecorder
       end
       Rails.logger.info("[observer] pruned #{pruned_agents} agent(s)") if pruned_agents.positive?
       deleted
+    end
+
+    # Retention for the other tables the observer writes. Content-addressed
+    # files on disk live in the harness's shared DocStore and are NOT deleted
+    # here (an agent may still reference them); only stale Document metadata
+    # rows are pruned.
+    def prune_auxiliary!(now: Time.current)
+      counts = {}
+      if (days = parse_positive_env("RUNES_OBSERVER_ALERT_RETENTION_DAYS", DEFAULT_ALERT_RETENTION_DAYS)).to_i.positive?
+        cutoff = now - days.days
+        counts[:alerts] = delete_in_batches(Alert.where("last_seen_at < ?", cutoff))
+      end
+      if (days = parse_positive_env("RUNES_OBSERVER_DOCUMENT_RETENTION_DAYS", DEFAULT_DOCUMENT_RETENTION_DAYS)).to_i.positive?
+        cutoff = now - days.days
+        counts[:documents] = delete_in_batches(Document.where("created_at < ?", cutoff))
+      end
+      if (days = parse_positive_env("RUNES_OBSERVER_WORKFLOW_RETENTION_DAYS", DEFAULT_WORKFLOW_RETENTION_DAYS)).to_i.positive?
+        cutoff = now - days.days
+        counts[:workflow_runs] = prune_workflow_runs!(cutoff)
+      end
+      counts.each do |table, count|
+        Rails.logger.info("[observer] pruned #{count} #{table}") if count.to_i.positive?
+      end
+      counts
+    end
+
+    def delete_in_batches(relation)
+      removed = 0
+      loop do
+        ids = relation.order(:id).limit(PRUNE_BATCH_SIZE).pluck(:id)
+        break if ids.empty?
+
+        removed += relation.klass.where(id: ids).delete_all
+      end
+      removed
+    end
+
+    def prune_workflow_runs!(cutoff)
+      removed = 0
+      loop do
+        ids = WorkflowRun.where("COALESCE(started_at, created_at) < ?", cutoff)
+                         .order(:id).limit(PRUNE_BATCH_SIZE).pluck(:id)
+        break if ids.empty?
+
+        WorkflowStep.where(workflow_run_id: ids).delete_all
+        removed += WorkflowRun.where(id: ids).delete_all
+      end
+      removed
     end
 
     # Agents used to accumulate forever: they were never part of retention, so

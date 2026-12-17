@@ -40,8 +40,9 @@ class ConnectorsController < ApplicationController
     @connector = Connector.find(params[:id])
     was_active = @connector.active?
     @connector.destroy!
-    # If the active connector is deleted, the ingest falls back to env on the
-    # next rebuild; bump the epoch so it does not keep watching a dead profile.
+    # Deleting the active row bumps the epoch via the model callback, so the
+    # ingest rebuilds: auto-activate a remaining profile if one exists, else
+    # it falls back to the env settings.
     ConnectorManager.activate!(Connector.first!) if was_active && Connector.any?
     redirect_to connectors_path, notice: "Connector #{@connector.name} deleted."
   end
@@ -66,7 +67,10 @@ class ConnectorsController < ApplicationController
   private
 
   def connector_params
+    # `active` is deliberately NOT mass-assignable: activation goes through
+    # ConnectorManager.activate! so the single-active invariant and the
+    # ingest epoch are always updated together.
     params.require(:connector).permit(:name, :host, :port, :transport, :tls,
-                                      :client_id, :username, :password_env, :active)
+                                      :client_id, :username, :password_env)
   end
 end

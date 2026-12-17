@@ -30,6 +30,8 @@ class MissionStore
 
   ID_RE = /\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/
   MAX_EPIC_BYTES = 20_000
+  HEADING_RE = /\A#+\s+/
+  JOURNAL_ROTATE_BYTES = 10 * 1024 * 1024
 
   class << self
     def root
@@ -82,20 +84,22 @@ class MissionStore
     def board_for(mission)
       mmd = File.join(root, "docs", "missions", "#{mission.id}.mmd")
       if File.file?(mmd) && kanban_available?
-        parsed = Runes::Kanban.parse(File.read(mmd))
-        {
-          source: :file, path: mmd, header: parsed[:header],
-          columns: parsed[:columns].transform_values { |tasks| tasks.map { |t| card(t.title, t.assignee, t.done, t.column) } }
-        }
-      else
-        {
-          source: :derived, path: nil, header: {},
-          columns: {
-            "todo" => Array(mission.todos).map { |t| card(todo_title(t), nil, false, "todo") },
-            "in_progress" => [], "done" => [], "blocked" => []
+        begin
+          text = File.read(mmd)
+          errors = Runes::Kanban.validate(text)
+          raise Runes::Kanban::Error, errors.join("; ") if errors.any?
+
+          parsed = Runes::Kanban.parse(text)
+          return {
+            source: :file, path: mmd, header: parsed[:header],
+            columns: parsed[:columns].transform_values { |tasks| tasks.map { |t| card(t.title, t.assignee, t.done, t.column) } }
           }
-        }
+        rescue StandardError
+          # A hand-edited or truncated .mmd must not 500 the plan page: fall
+          # back to the sidecar todos, which are still readable.
+        end
       end
+      derived_board(mission)
     end
 
     def mission_body(mission)
@@ -114,11 +118,19 @@ class MissionStore
       text = sanitize_body(body)
       dir = File.join(root, "docs", "epics")
       FileUtils.mkdir_p(dir)
-      n = next_epic_number(dir)
-      title = heading_of_text(text)
-      path = File.join(dir, "E-#{n}-#{slugify(title)}.md")
-      atomic_write(path, text)
-      path
+      lock_path = File.join(dir, ".epic-number.lock")
+      File.open(lock_path, File::RDWR | File::CREAT, 0o644) do |lock|
+        lock.flock(File::LOCK_EX)
+        begin
+          n = next_epic_number(dir)
+          title = heading_of_text(text)
+          path = File.join(dir, "E-#{n}-#{slugify(title)}.md")
+          atomic_write(path, text)
+          path
+        ensure
+          lock.flock(File::LOCK_UN)
+        end
+      end
     end
 
     def epic_path(id)
@@ -137,38 +149,57 @@ class MissionStore
       unless kanban_available?
         return { error: "harness Runes::Kanban is not on the load path" }
       end
+      unless index.is_a?(Integer) && index >= 0
+        return { error: "invalid card index #{index.inspect} (expected a non-negative integer)" }
+      end
       unless Runes::Kanban::STATUSES.include?(to)
         return { error: "unknown column #{to.inspect} (expected one of #{Runes::Kanban::STATUSES.join(', ')})" }
       end
 
       mmd = mmd_path(mission.id)
-      unless File.file?(mmd)
-        board = board_for(mission)
-        text = Runes::Kanban.render(
-          columns: board[:columns].transform_values { |cards| cards.map { |c| c[:title] } },
-          mission: mission.title
-        )
-        atomic_write(mmd, text)
+      ensure_mmd!(mission, mmd) unless File.file?(mmd)
+
+      outcome = nil
+      begin
+        Runes::Kanban.update_file(mmd) do |text|
+          errors = Runes::Kanban.validate(text)
+          if errors.any?
+            outcome = { error: "malformed board: #{errors.join('; ')}" }
+            next text
+          end
+
+          parsed = Runes::Kanban.parse(text)
+          all = Runes::Kanban::STATUSES.flat_map { |c| parsed[:columns][c].map { |t| [c, t] } }
+          entry = all[index]
+          if entry.nil?
+            outcome = { error: "no card at index #{index}" }
+            next text
+          end
+
+          from, task = entry
+          if from == to
+            outcome = { error: "card is already in #{to}" }
+            next text
+          end
+
+          parsed[:columns][from].delete(task)
+          task.column = to
+          task.done = (to == "done")
+          parsed[:columns][to] << task
+          new_text = Runes::Kanban.render(columns: parsed[:columns], header: parsed[:header])
+          errors = Runes::Kanban.validate(new_text)
+          if errors.any?
+            outcome = { error: "rendered board failed validation: #{errors.join('; ')}" }
+            next text
+          end
+
+          outcome = { from: from, to: to, title: task.title, path: mmd }
+          new_text
+        end
+      rescue Runes::Kanban::Error, SystemCallError, IOError, ArgumentError => e
+        return { error: "could not update board: #{e.message}" }
       end
-
-      parsed = Runes::Kanban.parse(File.read(mmd))
-      all = Runes::Kanban::STATUSES.flat_map { |c| parsed[:columns][c].map { |t| [c, t] } }
-      entry = all[index]
-      return { error: "no card at index #{index}" } unless entry
-
-      from, task = entry
-      return { error: "card is already in #{to}" } if from == to
-
-      parsed[:columns][from].delete(task)
-      task.column = to
-      task.done = (to == "done")
-      parsed[:columns][to] << task
-      new_text = Runes::Kanban.render(columns: parsed[:columns], header: parsed[:header])
-      errors = Runes::Kanban.validate(new_text)
-      return { error: "rendered board failed validation: #{errors.join('; ')}" } if errors.any?
-
-      atomic_write(mmd, new_text)
-      { from: from, to: to, title: task.title, path: mmd }
+      outcome || { error: "could not update board" }
     end
 
     # Append one JSONL line to the harness journal (the file JournalTail
@@ -179,8 +210,23 @@ class MissionStore
 
       path = configured.empty? ? File.join(harness_default_root, "log", "journal.jsonl") : configured
       FileUtils.mkdir_p(File.dirname(path))
-      File.open(path, "a") { |f| f.puts(JSON.generate(entry.merge("at" => Time.current.utc.iso8601))) }
+      line = JSON.generate(entry.merge("at" => Time.current.utc.iso8601))
+      # Same lock name as Runes::Agent::Journal so the observer and the
+      # harness serialize against each other (shared .mmd / journal tree).
+      lock_path = File.join(File.dirname(path), ".journal.lock")
+      File.open(lock_path, File::RDWR | File::CREAT, 0o644) do |lock|
+        lock.flock(File::LOCK_EX)
+        begin
+          rotate_journal(path) if File.exist?(path) && File.size(path) > JOURNAL_ROTATE_BYTES
+          File.open(path, "a") { |f| f.puts(line) }
+        ensure
+          lock.flock(File::LOCK_UN)
+        end
+      end
       true
+    rescue StandardError => e
+      Rails.logger.warn("[observer] journal append failed: #{e.class}: #{e.message}")
+      false
     end
 
     # Tests point RUNES_OBSERVER_WORKSPACE at a tmpdir.
@@ -194,13 +240,37 @@ class MissionStore
       File.join(root, "docs", "missions", "#{id}.mmd")
     end
 
+    def derived_board(mission)
+      {
+        source: :derived, path: nil, header: {},
+        columns: {
+          "todo" => Array(mission.todos).map { |t| card(todo_title(t), nil, false, "todo") },
+          "in_progress" => [], "done" => [], "blocked" => []
+        }
+      }
+    end
+
+    def ensure_mmd!(mission, mmd)
+      board = board_for(mission)
+      text = Runes::Kanban.render(
+        columns: board[:columns].transform_values { |cards| cards.map { |c| c[:title] } },
+        mission: mission.title
+      )
+      FileUtils.mkdir_p(File.dirname(mmd))
+      begin
+        File.open(mmd, File::WRONLY | File::CREAT | File::EXCL, 0o644) { |f| f.write(text) }
+      rescue Errno::EEXIST
+        # Another mover created it first; update_file will read that version.
+      end
+    end
+
     def sanitize_body(body)
       text = body.to_s.gsub(/\r\n?/, "\n").strip
       raise Error, "epic body is empty" if text.empty?
       raise Error, "epic body exceeds #{MAX_EPIC_BYTES} bytes" if text.bytesize > MAX_EPIC_BYTES
 
       # Guarantee a markdown heading: without one the first line becomes it.
-      unless text.start_with?("#")
+      unless text.lines.first.to_s.match?(HEADING_RE)
         first, rest = text.split("\n", 2)
         text = "# #{first.strip}\n\n#{rest}"
       end
@@ -209,7 +279,10 @@ class MissionStore
 
     def heading_of_text(text)
       text.each_line do |line|
-        return line.sub(/\A#+\s*/, "").strip if line.start_with?("#")
+        next unless line.match?(HEADING_RE)
+
+        title = line.sub(/\A#+\s+/, "").strip
+        return title unless title.empty?
       end
       "Untitled epic"
     end
@@ -225,9 +298,26 @@ class MissionStore
     end
 
     def atomic_write(path, content)
-      tmp = "#{path}.tmp-#{Process.pid}"
-      File.open(tmp, "w") { |f| f.write(content) }
+      dir = File.dirname(path)
+      FileUtils.mkdir_p(dir)
+      tmp = File.join(dir, ".#{File.basename(path)}.tmp-#{Process.pid}-#{Thread.current.object_id}-#{SecureRandom.hex(6)}")
+      File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o644) do |f|
+        f.write(content)
+        f.flush
+        f.fsync
+      end
       File.rename(tmp, path)
+      path
+    ensure
+      File.delete(tmp) if tmp && File.exist?(tmp)
+    end
+
+    def rotate_journal(path)
+      archive = "#{path}.#{Time.now.utc.strftime('%Y%m%dT%H%M%S%L')}-#{SecureRandom.hex(3)}"
+      File.rename(path, archive)
+      Rails.logger.info("[observer] rotated journal to #{File.basename(archive)}")
+    rescue StandardError => e
+      Rails.logger.warn("[observer] journal rotation failed: #{e.class}: #{e.message}")
     end
 
     def mission_for(path)
@@ -252,7 +342,10 @@ class MissionStore
 
     def heading_of(path)
       File.foreach(path) do |line|
-        return line.sub(/\A#+\s*/, "").strip if line.start_with?("#")
+        next unless line.match?(HEADING_RE)
+
+        title = line.sub(/\A#+\s+/, "").strip
+        return title unless title.empty?
       end
       File.basename(path, ".md")
     rescue StandardError

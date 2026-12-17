@@ -139,6 +139,35 @@ class MissionStoreTest < ActiveSupport::TestCase
     assert_match(/already/, MissionStore.move_card(m, index: 0, to: "todo")[:error])
   end
 
+  test "board_for falls back to derived todos on a malformed .mmd" do
+    File.write(File.join(@tmp, "docs", "missions", "20261112-100000-def-contact.mmd"),
+               "not a kanban\n  - [ ] broken line\n")
+    m = MissionStore.find_mission("20261112-100000-def-contact")
+    board = MissionStore.board_for(m)
+
+    assert_equal :derived, board[:source]
+    assert_equal "Appeler Jean", board[:columns]["todo"].first[:title]
+  end
+
+  test "move_card rejects malformed boards and negative indexes without writing" do
+    mmd = File.join(@tmp, "docs", "missions", "20261112-100000-def-contact.mmd")
+    File.write(mmd, "not a kanban\n  - [ ] broken line\n")
+    m = MissionStore.find_mission("20261112-100000-def-contact")
+    before = File.read(mmd)
+
+    assert_match(/malformed board/, MissionStore.move_card(m, index: 0, to: "done")[:error])
+    assert_equal before, File.read(mmd)
+
+    assert_match(/invalid card index/, MissionStore.move_card(m, index: -1, to: "done")[:error])
+    assert_match(/invalid card index/, MissionStore.move_card(m, index: "0", to: "done")[:error])
+  end
+
+  test "write_epic only treats markdown headings with a space as headings" do
+    path = MissionStore.write_epic("#hashtag title\n\nbody")
+    assert File.read(path).start_with?("# #hashtag title"), "non-heading gets a real heading"
+    assert_match(/hashtag-title/, File.basename(path))
+  end
+
   test "move_card creates the .mmd from sidecar todos when none exists" do
     File.delete(File.join(@tmp, "docs", "missions", "20261112-100000-def-contact.mmd"))
     m = MissionStore.find_mission("20261112-100000-def-contact")
@@ -164,6 +193,26 @@ class MissionStoreTest < ActiveSupport::TestCase
     entry = JSON.parse(lines.first)
     assert_equal "board_card_moved", entry["event"]
     assert entry["at"].present?
+  ensure
+    ENV["RUNES_OBSERVER_JOURNAL"] = old
+  end
+
+  test "append_journal serializes concurrent writers and rotates a large log" do
+    journal = File.join(@tmp, "log", "journal.jsonl")
+    old = ENV["RUNES_OBSERVER_JOURNAL"]
+    ENV["RUNES_OBSERVER_JOURNAL"] = journal
+    FileUtils.mkdir_p(File.dirname(journal))
+    File.open(journal, "w") { |f| f.truncate(MissionStore::JOURNAL_ROTATE_BYTES + 1) }
+
+    threads = 12.times.map do |i|
+      Thread.new { MissionStore.append_journal("event" => "e#{i}") }
+    end
+    threads.each(&:join)
+
+    lines = File.readlines(journal)
+    assert_equal 12, lines.size
+    assert_equal (0...12).map { |i| "e#{i}" }.sort, lines.map { |l| JSON.parse(l)["event"] }.sort
+    assert_operator Dir.glob("#{journal}.*").size, :>=, 1, "the oversized journal was rotated"
   ensure
     ENV["RUNES_OBSERVER_JOURNAL"] = old
   end

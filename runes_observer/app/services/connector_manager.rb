@@ -33,20 +33,19 @@ class ConnectorManager
       settings[:tls] = true if connector.tls
       if connector.username.present?
         settings[:username] = connector.username
-        password = connector.password_env.present? ? ENV[connector.password_env] : nil
+        password = resolve_password(connector)
         settings[:password] = password if password
       end
       settings
     end
 
-    # Flip the active connector and bump the epoch so a running ingest
-    # rebuilds its transport. Transactional: exactly one active row afterwards.
+    # Flip the active connector; the Connector model callback deactivates any
+    # other active row and bumps the ingest epoch in the same transaction, so
+    # a running ingest rebuilds its transport. Exactly one active row remains.
     def activate!(connector)
       Connector.transaction do
         Connector.where(active: true).where.not(id: connector.id).update_all(active: false)
         connector.update!(active: true)
-        status = IngestStatus.current
-        status.update!(connector_epoch: status.connector_epoch + 1)
       end
       connector
     end
@@ -73,8 +72,23 @@ class ConnectorManager
 
     private
 
+    # Defense in depth for rows created before the model validation existed:
+    # never read an arbitrary env var as a broker password.
+    def resolve_password(connector)
+      name = connector.password_env.to_s
+      return nil unless name.match?(/\ARUNES_CONNECTOR_[A-Z0-9_]+\z/)
+
+      ENV[name].presence
+    end
+
     def probe_once(connector, seconds)
       raise "Runes::Transport is not loaded" unless defined?(Runes::Transport)
+
+      # Never let an operator env value hold a web worker forever, and never
+      # leak the TCP/TLS connection when subscribe or sleep raises.
+      seconds = seconds.to_f
+      seconds = 0.05 if seconds <= 0.05
+      seconds = 30.0 if seconds > 30.0
 
       settings = {
         host: connector.host, port: connector.port, kind: connector.transport.presence,
@@ -83,19 +97,25 @@ class ConnectorManager
       settings[:tls] = true if connector.tls
       if connector.username.present?
         settings[:username] = connector.username
-        password = connector.password_env.present? ? ENV[connector.password_env] : nil
+        password = resolve_password(connector)
         settings[:password] = password if password
       end
 
-      transport = Runes::Transport.build(**settings)
-      transport.connect
+      transport = nil
       cards = Queue.new
+      transport = Runes::Transport.build(**settings)
+      transport.connect unless transport.connected?
       transport.subscribe(A2A_DISCOVERY) { |_msg| cards << true }
       sleep seconds
-      transport.disconnect
       { state: "ok", cards: cards.size, detail: "#{cards.size} retained agent card(s) in #{seconds}s" }
     rescue StandardError => e
       { state: "error", cards: 0, detail: "#{e.class}: #{e.message}" }
+    ensure
+      begin
+        transport&.disconnect
+      rescue StandardError
+        nil
+      end
     end
   end
 end

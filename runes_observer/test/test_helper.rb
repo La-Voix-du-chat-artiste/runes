@@ -1,4 +1,9 @@
 ENV["RAILS_ENV"] ||= "test"
+# Writes are fail-closed by default. The legacy controller/flow tests below
+# exercise write routes without credentials; set the explicit local opt-in so
+# they keep testing the feature, while TokenAuthTest deletes it to assert the
+# fail-closed default.
+ENV["RUNES_OBSERVER_ALLOW_INSECURE_WRITES"] = "1"
 # Tests must never tail the developer's real harness journal: it exists in
 # this checkout, and a background tail inserting rows would make counts and
 # ordering depend on whatever the last local run wrote. JournalTailTest builds

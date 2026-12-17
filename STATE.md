@@ -100,8 +100,12 @@ Where the current goal stands (it stays **active**):
   drag-and-drop card moves re-rendered through `Runes::Kanban` + journaled +
   `runes/board/moved`); `/theatre` + `/wall` live agent graph with particles
   from `/feed?fields=1`. All non-GET routes are gated by
-  `RUNES_OBSERVER_TOKEN` when set (PR-3). Observer suite: **326 runs /
-  1 633 assertions green**.
+  `RUNES_OBSERVER_TOKEN` when set (PR-3), and **fail-closed** by default:
+  without a token non-GET returns 403 unless
+  `RUNES_OBSERVER_ALLOW_INSECURE_WRITES=1`; tokens compare in constant time,
+  API writes with a valid token skip CSRF, publisher envelopes can be signed
+  (`RUNES_OBSERVER_SIGN`), and non-GET requests leave structured audit lines.
+  Observer suite: **347 runs / 1 754 assertions green**.
 - **Next, in order:** the durable, scoped backlog is **`ENHANCEMENT.md`**
   (WASI round-trip diagnosis, fleet v0.2 + planner worlds, observatory P1,
   pipeline promotion, gated optional). In short: (1) fleet — chat-driven
@@ -152,7 +156,7 @@ Where the current goal stands (it stays **active**):
 
 ```
 bundle exec rake test                 # parent harness: 1148 runs / 6802 assertions / 0 failures / 3 skips
-cd runes_observer && bin/rails test   # observatory: 241 runs / 1220 assertions / 0 failures
+cd runes_observer && bin/rails test   # observatory: 347 runs / 1754 assertions / 0 failures
 bundle exec ruby tmp/verify_mqtt5_live.rb   # live mosquitto 2.1.2: ALL CHECKS PASSED
 ```
 
@@ -339,8 +343,9 @@ runes_observer/        Rails 8.1 observatory (fleet + packet UI, A2A aware)
    unauthenticated on localhost.
 5. **MCP client does not service server-initiated requests** (sampling,
    roots); stdio only.
-6. **The observatory has no auth** and stores everything in SQLite; the
-   live feed is poll-based.
+6. **The observatory gates writes fail-closed** (`RUNES_OBSERVER_TOKEN`, or an
+   explicit insecure local opt-in) but GET pages stay open; it stores
+   everything in SQLite and the live feed is poll-based.
 7. **Symlink TOCTOU** on `write_file` (openat-style confinement would
    close it).
 

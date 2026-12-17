@@ -31,6 +31,13 @@ class ConnectorsControllerTest < ActionDispatch::IntegrationTest
     end
   end
 
+  test "create ignores an attempted active mass assignment" do
+    post connectors_path, params: { connector: { name: "sneaky", host: "127.0.0.1", port: 1883,
+                                                 transport: "inproc", active: true } }
+    assert_redirected_to connectors_path
+    refute Connector.find_by(name: "sneaky").active?
+  end
+
   test "create with invalid params re-renders the form" do
     assert_no_difference "Connector.count" do
       post connectors_path, params: { connector: { name: "", host: "", port: 0, transport: "nope" } }

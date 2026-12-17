@@ -10,8 +10,8 @@ shows what the fleet is doing — and, since the workspace update
   ended (Last Will), with their tools, workspace and last-seen age.
 - **Live packet feed** — every PUBLISH on `runes/#`, newest first,
   expandable to the raw JSON payload (a bounded summary inline; the full
-  body at `/packets/:id`). `?fields=1` adds structured columns for
-  non-DOM consumers (the theatre).
+  body at `/packets/:id`). `?fields=1` returns structured columns only (no
+  rendered HTML and no aggregate stats) for non-DOM consumers (the theatre).
 - **Agent view** — click an agent for its card, its **interactions**
   (grouped by `request_id`, with the whole prompt → progress → response →
   journal timeline, paginated), and its recent packet history.
@@ -40,10 +40,14 @@ shows what the fleet is doing — and, since the workspace update
   (observed fleet + declared fleet as dashed), with message particles
   animated from `/feed`.
 
-**Write paths are gated**: when `RUNES_OBSERVER_TOKEN` is set, every non-GET
-route requires it (`Authorization: Bearer <token>`, or HTTP Basic with the
-token as password). GET stays open. Without the env var the app is read-only
-as before.
+**Write paths are fail-closed**: every non-GET route requires
+`RUNES_OBSERVER_TOKEN` (`Authorization: Bearer <token>`, or HTTP Basic with
+the token as password), constant-time compared. With no token configured,
+writes return 403 until the deployment explicitly opts into a trusted local
+demo with `RUNES_OBSERVER_ALLOW_INSECURE_WRITES=1`. GET/HEAD stay open.
+A valid token skips CSRF for API writes; browser forms still use the CSRF
+token. Every non-GET request writes a structured `[observer][audit]` line
+(method, route, status, actor mode, remote IP) without credentials/body.
 
 ![The workspace: live feed, board, agents and runs in one page](../docs/images/workspace.png)
 
@@ -226,7 +230,15 @@ bin/rails runes:reset                # delete every observed packet and agent
 | `RUNES_OBSERVER_REQUIRE_SIGNATURES` | unset | `1` makes the dashboard shout about unsigned traffic in the last hour |
 | `RUNES_OBSERVER_RETENTION_DAYS` | `7` | Prune packets older than this |
 | `RUNES_OBSERVER_MAX_PACKETS` | `200000` | Hard cap on stored packets; `0` or less (or non-numeric) means no cap |
-| `RUNES_OBSERVER_TOKEN` | unset | When set, every non-GET route requires it (Bearer or Basic password); GET stays open |
+| `RUNES_OBSERVER_ALERT_RETENTION_DAYS` | `30` | Prune alerts not seen for this many days (`0` disables) |
+| `RUNES_OBSERVER_DOCUMENT_RETENTION_DAYS` | `30` | Prune stale document metadata rows (`0` disables; content-addressed files on disk are kept) |
+| `RUNES_OBSERVER_WORKFLOW_RETENTION_DAYS` | `30` | Prune workflow runs (and their steps) older than this (`0` disables) |
+| `RUNES_OBSERVER_TOKEN` | unset | Required for non-GET routes (Bearer or Basic password); GET stays open. Unset means writes are refused unless the insecure opt-in below is set |
+| `RUNES_OBSERVER_ALLOW_INSECURE_WRITES` | unset | `1` allows unauthenticated non-GET writes for a trusted local demo (ignored when `RUNES_OBSERVER_TOKEN` is set) |
+| `RUNES_OBSERVER_SIGN` | unset | `1` signs outbound publisher envelopes with the observer Ed25519 identity (freshness `ts`/`nonce` included); needs `Runes::Security` on the load path |
+| `RUNES_OBSERVER_AGENT_ID` | `runes-observer` | Agent id used for the publisher signing identity |
+| `RUNES_OBSERVER_KEYS_DIR` | harness identity dir | Where the publisher loads/creates its signing key |
+| `RUNES_OBSERVER_KEY` | unset | PEM private-key string or path for the publisher signing identity (overrides keys dir) |
 | `RUNES_OBSERVER_DOCSTORE` | `<harness>/docs/store` | Root of the content-addressed document store |
 | `RUNES_OBSERVER_WORKSPACE` | harness root (`RUNES_ROOT` aware) | Workspace whose `docs/epics` + `docs/missions` the `/plan` pages read and write |
 | `RUNES_OBSERVER_PUBLISH` | `on` | `off` disables the web process's fabric announcements (`runes/docs/added`, `runes/board/moved`, plan prompts) |
@@ -236,7 +248,7 @@ bin/rails runes:reset                # delete every observed packet and agent
 ## Tests
 
 ```bash
-bin/rails test     # 326 runs, 1 633 assertions
+bin/rails test     # 347 runs, 1 754 assertions
 ```
 
 Covers the topic classifier (every Runes topic shape, including the A2A
@@ -263,7 +275,8 @@ filtered log.
 - `json` is pinned to `~> 2.21`: the `json 3.0.0` gem on this machine
   changed `JSON.parse`'s signature, which breaks Rails 8.1's
   ActiveSupport::JSON decoding of flash/cookie metadata.
-- The app is a viewer by default; the write paths (epic composer, plan
-  trigger, board moves, connector activation, document upload) exist but are
-  gated behind `RUNES_OBSERVER_TOKEN` — set it before pointing the app at a
-  shared broker.
+- Writes are fail-closed by default: set `RUNES_OBSERVER_TOKEN` before
+  using the write paths (epic composer, plan trigger, board moves, connector
+  activation, document upload) or pointing the app at a shared broker. The
+  insecure opt-in exists only for a trusted local demo. Connector secrets are
+  read only from `RUNES_CONNECTOR_*` env vars.

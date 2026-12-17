@@ -9,6 +9,7 @@ export default class extends Controller {
   static values = {
     data: String,
     feedUrl: String,
+    lastId: { type: Number, default: 0 },
     interval: { type: Number, default: 2500 }
   }
   static targets = ["canvas", "particles", "pulseCount"]
@@ -21,7 +22,10 @@ export default class extends Controller {
       this.edges.set(`${e.from}→${e.to}`, e)
     }
     this.particles = []
-    this.lastId = 0
+    // Start at the server's newest packet id: the SVG already shows the
+    // graph, and replaying the stored history on every page load would
+    // animate old traffic as if it were live.
+    this.lastId = this.lastIdValue || 0
     this.count = 0
     this.raf = null
     this.poll()

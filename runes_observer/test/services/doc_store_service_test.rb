@@ -26,13 +26,14 @@ class DocStoreServiceTest < ActiveSupport::TestCase
     assert_equal "# hi\n", File.read(DocStoreService.path_for(doc.sha, ext: "md"))
   end
 
-  test "identical content is stored once and the row is reused" do
-    first = DocStoreService.put_string("same", ext: "txt", name: "one.txt")
-    second = DocStoreService.put_string("same", ext: "txt", name: "two.txt")
+  test "identical content is stored once and keeps the first upload metadata" do
+    first = DocStoreService.put_string("same", ext: "txt", name: "one.txt", uploaded_by: "alice")
+    second = DocStoreService.put_string("same", ext: "txt", name: "two.txt", uploaded_by: "bob")
 
     assert_equal first.sha, second.sha
     assert_equal first.id, second.id
-    assert_equal "two.txt", second.reload.name
+    assert_equal "one.txt", second.reload.name
+    assert_equal "alice", second.uploaded_by
     assert_equal 1, Document.where(sha: first.sha).count
   end
 
@@ -66,6 +67,32 @@ class DocStoreServiceTest < ActiveSupport::TestCase
       tempfile: StringIO.new("x" * (DocStoreService::MAX_BYTES + 1)), filename: "big.txt"
     )
     assert_raises(DocStoreService::Error) { DocStoreService.put_upload(big) }
+  end
+
+  test "put_upload rejects an oversized upload before reading it" do
+    upload = Class.new do
+      attr_reader :original_filename
+      def initialize
+        @original_filename = "huge.txt"
+      end
+      def size = DocStoreService::MAX_BYTES + 1
+      def read
+        raise "must not read an oversized upload"
+      end
+    end.new
+
+    error = assert_raises(DocStoreService::Error) { DocStoreService.put_upload(upload) }
+    assert_match(/exceeds/, error.message)
+  end
+
+  test "empty uploads and invalid records surface as DocStoreService::Error" do
+    empty = ActionDispatch::Http::UploadedFile.new(
+      tempfile: StringIO.new(""), filename: "empty.txt", type: "text/plain"
+    )
+    error = assert_raises(DocStoreService::Error) { DocStoreService.put_upload(empty) }
+    assert_match(/empty/, error.message)
+
+    assert_raises(DocStoreService::Error) { DocStoreService.put_string("", ext: "txt", name: "x.txt") }
   end
 
   test "validators" do

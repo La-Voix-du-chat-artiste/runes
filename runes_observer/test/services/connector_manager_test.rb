@@ -12,9 +12,9 @@ class ConnectorManagerTest < ActiveSupport::TestCase
   end
 
   test "active_settings comes from the active row, password resolved from its env var" do
-    ENV["TEST_CONNECTOR_PW"] = "s3cret"
+    ENV["RUNES_CONNECTOR_TEST_PW"] = "s3cret"
     Connector.create!(name: "prod", host: "broker.example", port: 8883, transport: "mqtt5",
-                      tls: true, username: "observer", password_env: "TEST_CONNECTOR_PW", active: true)
+                      tls: true, username: "observer", password_env: "RUNES_CONNECTOR_TEST_PW", active: true)
 
     settings = ConnectorManager.active_settings
     assert_equal "broker.example", settings[:host]
@@ -24,7 +24,7 @@ class ConnectorManagerTest < ActiveSupport::TestCase
     assert_equal "observer", settings[:username]
     assert_equal "s3cret", settings[:password]
   ensure
-    ENV.delete("TEST_CONNECTOR_PW")
+    ENV.delete("RUNES_CONNECTOR_TEST_PW")
   end
 
   test "activate! flips the active row and bumps the epoch exactly once per activation" do
@@ -41,6 +41,37 @@ class ConnectorManagerTest < ActiveSupport::TestCase
     assert b.reload.active?
     assert_equal epoch0 + 2, IngestStatus.current.connector_epoch
     assert_equal 1, Connector.active.count
+  end
+
+  test "password_env only accepts the RUNES_CONNECTOR_* namespace" do
+    bad = Connector.new(name: "bad", host: "h", port: 1883, transport: "mqtt5",
+                        password_env: "AWS_SECRET_ACCESS_KEY")
+    refute bad.valid?
+    assert_match(/RUNES_CONNECTOR_/, bad.errors[:password_env].join)
+
+    good = Connector.new(name: "good", host: "h", port: 1883, transport: "mqtt5",
+                         password_env: "RUNES_CONNECTOR_PROD_PW")
+    assert good.valid?, good.errors.full_messages.join
+    assert Connector.new(name: "blank", host: "h", port: 1883, transport: "mqtt5", password_env: "").valid?
+  end
+
+  test "the single-active invariant holds for direct model writes and bumps the epoch on bus changes" do
+    epoch0 = IngestStatus.current.connector_epoch
+    a = Connector.create!(name: "first", host: "h1", port: 1883, transport: "inproc", active: true)
+    assert_equal epoch0 + 1, IngestStatus.current.connector_epoch
+    b = Connector.create!(name: "second", host: "h2", port: 1884, transport: "inproc", active: true)
+    refute a.reload.active?
+    assert b.active?
+    assert_equal 1, Connector.active.count
+    assert_equal epoch0 + 2, IngestStatus.current.connector_epoch
+
+    b.update!(host: "h3")
+    assert_equal epoch0 + 3, IngestStatus.current.connector_epoch
+    a.update!(host: "h4")
+    assert_equal epoch0 + 3, IngestStatus.current.connector_epoch, "inactive row changes do not rebuild ingest"
+
+    b.destroy!
+    assert_equal epoch0 + 4, IngestStatus.current.connector_epoch
   end
 
   test "probe against an inproc hub reads retained agent cards" do

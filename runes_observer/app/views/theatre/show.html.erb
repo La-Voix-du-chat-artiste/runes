@@ -11,6 +11,7 @@
          data-controller="theatre"
          data-theatre-data-value="<%= @graph.to_json %>"
          data-theatre-feed-url-value="<%= feed_path(fields: 1) %>"
+         data-theatre-last-id-value="<%= @last_id.to_i %>"
          data-theatre-interval-value="2500">
   <div class="panel__head">
     <span class="panel__title">Live fleet</span>

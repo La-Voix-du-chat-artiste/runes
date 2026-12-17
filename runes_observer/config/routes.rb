@@ -41,7 +41,10 @@ Rails.application.routes.draw do
   get "plan/missions/:id", to: "plan#show", as: :plan_mission
   post "plan/epics", to: "plan#create_epic", as: :plan_epics
   post "plan/epics/:id/plan", to: "plan#plan_epic", as: :plan_epic
-  post "plan/missions/:id/board/cards/:index/move", to: "plan#move_card", as: :move_plan_card
+  # Let malformed indexes (e.g. "1.5", "abc") reach the controller so it can
+  # answer 422 consistently instead of the router treating the dot as a format.
+  post "plan/missions/:id/board/cards/:index/move", to: "plan#move_card",
+       as: :move_plan_card, format: false, constraints: { index: %r{[^/]+} }
 
   # Workspace slice 2D: the theatre — all agents in one live picture — and the
   # /wall kiosk (no nav, meta refresh).

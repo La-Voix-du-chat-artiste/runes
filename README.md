@@ -534,9 +534,11 @@ addressed, announced on the fabric), **connectors** at `/connectors`
 **plan** at `/plan` (epics and missions from the workspace `docs/`, with
 drag-and-drop card moves written back through `Runes::Kanban`), and the
 **theatre** at `/theatre` (all agents in one live graph, message particles
-animated from the feed; `/wall` is the kiosk). Write paths are gated by
-`RUNES_OBSERVER_TOKEN`. Ingest goes through
-`Runes::Transport`, so `inproc` mode needs no broker at all.
+animated from the feed; `/wall` is the kiosk). Write paths are **fail-closed**:
+every non-GET route requires `RUNES_OBSERVER_TOKEN` (Bearer or HTTP Basic)
+unless `RUNES_OBSERVER_ALLOW_INSECURE_WRITES=1` is explicitly set for a
+trusted local demo. Ingest goes through `Runes::Transport`, so `inproc` mode
+needs no broker at all.
 
 ```bash
 cd runes_observer && bin/rails db:prepare
@@ -562,7 +564,7 @@ Measured, not remembered — `ruby scripts/receipts.rb` prints all of them.
 | --- | --- |
 | `lib/` | **30 143 lines** across 132 files |
 | `test/` | **20 152 lines** across 83 files |
-| Suite | **1 144 runs, 6 782 assertions, 0 failures, 3 skips** — no keys, no network (observer: 326 / 0) |
+| Suite | **1 144 runs, 6 782 assertions, 0 failures, 3 skips** — no keys, no network (observer: 347 runs / 1 754 assertions / 0 failures) |
 | Executables | **8**: TUI, daemon, client, MCP, replay, ACL, workflow, kanban |
 | The seven runes | `agent` 728, `chat` 503, `repeat` 203, `cmd` 207, `map` 183, `ruby` 78, `call` 68 |
 | MQTT 5 adapter | **1 148 lines**, hand-rolled, live-verified against mosquitto 2.1.2 — and it *reconnects* |
@@ -586,7 +588,9 @@ Measured, not remembered — `ruby scripts/receipts.rb` prints all of them.
   covers envelopes, not every progress event.
 - `parallel` is threads: no cooperative cancellation of a running iteration.
 - MQTT 3.1.1 is compatibility-only (no shared groups, no properties) and
-  refuses loudly. The observatory has no auth — fine on localhost.
+  refuses loudly. The observatory's write routes are fail-closed behind
+  `RUNES_OBSERVER_TOKEN` (or an explicit local insecure opt-in), but GET
+  pages stay open and it is still a localhost-grade SQLite app.
 - One-shot tool feedback: a single build plan does not loop
   plan→execute→feed-back; missions compensate with verify-and-resume.
 - Symlink TOCTOU in `safe_path`; TUI renders broker-supplied text (control
